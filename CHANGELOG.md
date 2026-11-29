@@ -8,8 +8,6 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 
 A fix release for 0.5.0. Everything here was validated offline (unit and integration tests); none of it was tried in the game, and the look of the Toolkit changes was not checked in a real window by the tests.
 
-- **Known problem, not fixed.** In one test client (US EP4.5 line, version 111), replacing `Sound/ch_potion01.wav` with `shaiya archive replace --in-place` made the game freeze on entering the world, even when the replacement was a byte-for-byte copy of the original file; replacing models, textures and animations the same way did not. The cause is not found: a static read of the client's loading code and the archive index showed nothing that depends on where the entry sits in `data.saf`. Test sound replacements on a copy until it is understood.
-
 ### shaiya (CLI)
 
 - `shaiya patch rollback` without `--id`, and `shaiya patch history`, now find the newest change correctly when two changes were made in the same second; new journal folders carry a counter. Older journals still read.
