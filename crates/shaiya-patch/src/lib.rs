@@ -76,11 +76,35 @@ fn zip_err(e: zip::result::ZipError) -> Error {
 }
 
 fn open_zip(patch: &Path) -> Result<ZipArchive<File>> {
-    let f = File::open(patch).map_err(|e| Error::io(patch, e))?;
+    zip_of(File::open(patch).map_err(|e| Error::io(patch, e))?, patch)
+}
+
+fn zip_of(f: File, patch: &Path) -> Result<ZipArchive<File>> {
     ZipArchive::new(f).map_err(|e| match e {
         zip::result::ZipError::Io(e) => Error::io(patch, e),
         other => Error::format(patch.display().to_string(), None, format!("not a valid patch: {other}")),
     })
+}
+
+/// Opens the patch once. With a key, its `<patch>.sig` must verify against the bytes of this very handle (held under a shared lock, which
+/// keeps other programs from writing to it on Windows), and the archive is read from the same handle: a file swapped for another one
+/// after the check cannot reach the apply, because the path is never opened a second time. Without a key it is a plain open.
+pub(crate) fn open_checked(patch: &Path, key: Option<&VerifyKey>, job: &Job) -> Result<ZipArchive<File>> {
+    let mut f = File::open(patch).map_err(|e| Error::io(patch, e))?;
+    if let Some(k) = key {
+        match f.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Refused(format!("{} is being written by another program; try again when it is done", patch.display()))),
+            // a file system that cannot lock: the handle still pins the bytes against a replaced file
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => {}
+        }
+        sign::verify_open(&k.public_hex, k.check_version, &mut f, patch, None, job).map_err(|e| match e {
+            Error::Cancelled => Error::Cancelled,
+            Error::Refused(m) => Error::Refused(m),
+            other => Error::Refused(format!("signature check failed for {}: {other}", patch.display())),
+        })?;
+        io::Seek::rewind(&mut f).map_err(|e| Error::io(patch, e))?;
+    }
+    zip_of(f, patch)
 }
 
 fn io_at<T>(path: &Path, r: io::Result<T>) -> Result<T> {
@@ -220,13 +244,17 @@ pub fn contents(patch: &Path) -> Result<Contents> {
 /// most `max_len`: archive files first, then loose files. Nothing is written; `update.saf` is read as a stream (one pass, files in
 /// order of their offsets), so at most one file is in memory at a time.
 pub fn read_files(patch: &Path, max_len: u64, want: &dyn Fn(&str) -> bool, visit: &mut dyn FnMut(&str, &[u8]), job: &Job) -> Result<()> {
-    let mut z = open_zip(patch)?;
-    let idx = read_index(&mut z)?;
+    read_files_in(&mut open_zip(patch)?, patch, max_len, want, visit, job)
+}
+
+/// [`read_files`] on a patch that is already open (`patch` only names it in errors).
+pub(crate) fn read_files_in(z: &mut ZipArchive<File>, patch: &Path, max_len: u64, want: &dyn Fn(&str) -> bool, visit: &mut dyn FnMut(&str, &[u8]), job: &Job) -> Result<()> {
+    let idx = read_index(z)?;
     let mut wanted: Vec<(String, u64, u32)> =
         idx.files().into_iter().filter(|(p, e)| want(p) && (e.length as u64) <= max_len && e.length > 0).map(|(p, e)| (p, e.offset, e.length)).collect();
     wanted.sort_by_key(|w| w.1);
     if !wanted.is_empty() {
-        let i = find(&mut z, SAF).ok_or_else(|| Error::format("patch", None, "patch has no update.saf"))?;
+        let i = find(z, SAF).ok_or_else(|| Error::format("patch", None, "patch has no update.saf"))?;
         let mut stream = z.by_index(i).map_err(zip_err)?;
         let mut pos = 0u64;
         let mut buf: Vec<u8> = Vec::new();
@@ -255,7 +283,7 @@ pub fn read_files(patch: &Path, max_len: u64, want: &dyn Fn(&str) -> bool, visit
         // entries that overlap an earlier one: read again from the start
         for (path, offset, length) in later {
             job.check()?;
-            let i = find(&mut z, SAF).ok_or_else(|| Error::format("patch", None, "patch has no update.saf"))?;
+            let i = find(z, SAF).ok_or_else(|| Error::format("patch", None, "patch has no update.saf"))?;
             let mut s = z.by_index(i).map_err(zip_err)?;
             io::copy(&mut (&mut s).take(offset), &mut io::sink()).map_err(|e| Error::io(patch, e))?;
             buf.clear();
@@ -265,7 +293,7 @@ pub fn read_files(patch: &Path, max_len: u64, want: &dyn Fn(&str) -> bool, visit
             }
         }
     }
-    for (i, name, size) in loose_entries(&mut z) {
+    for (i, name, size) in loose_entries(z) {
         job.check()?;
         if size == 0 || size > max_len || !want(&name) {
             continue;
@@ -419,21 +447,14 @@ fn temp_saf_name() -> String {
 /// loose files next to their targets (protected names as `<name>.new`), then `shaiya_archive::edit::apply_in_place`. Temps are removed
 /// on every path out.
 pub fn apply_with(patch: &Path, client: &Path, opts: &ApplyOptions, job: &Job) -> Result<Report> {
-    // the signature first: nothing is read from the client when it fails
-    if let Some(k) = &opts.require_signature {
-        sign::verify_file(&k.public_hex, k.check_version, patch, None, job).map_err(|e| match e {
-            Error::Cancelled => Error::Cancelled,
-            Error::Refused(m) => Error::Refused(m),
-            other => Error::Refused(format!("signature check failed for {}: {other}", patch.display())),
-        })?;
-    }
+    // the signature first: nothing is read from the client when it fails. The archive is read from the handle that was verified.
+    let mut z = open_checked(patch, opts.require_signature.as_ref(), job)?;
     client::recover(client)?;
     let files = ClientFiles::locate(client)?;
     if opts.check_in_use {
         client::ensure_not_in_use(&files)?;
     }
     job.stage("unpacking");
-    let mut z = open_zip(patch)?;
     let pidx = read_index(&mut z)?;
     let loose = checked_loose(patch, &mut z)?;
     let mut ep = edit_plan_of(patch, &mut z, &pidx)?;

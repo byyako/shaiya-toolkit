@@ -29,6 +29,12 @@ impl Hasher {
 /// Streams the file with a 1 MiB buffer and reports `Unit::Bytes` progress; stops with `Error::Cancelled` when the job is cancelled.
 pub fn sha256_file(path: &Path, job: &Job) -> Result<[u8; 32]> {
     let mut f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+    sha256_open(&mut f, path, job)
+}
+
+/// SHA-256 of what is left to read of the open file `f` (`path` only names it in errors). Lets a caller hash a file through the handle it
+/// goes on to use, so the bytes that were hashed are the bytes that are read afterwards.
+pub fn sha256_open(f: &mut std::fs::File, path: &Path, job: &Job) -> Result<[u8; 32]> {
     let len = f.metadata().map(|m| m.len()).ok();
     job.total(len, Unit::Bytes);
     let mut h = Sha256::new();

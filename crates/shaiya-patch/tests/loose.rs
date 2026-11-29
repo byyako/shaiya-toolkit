@@ -165,6 +165,29 @@ fn a_required_signature_is_checked_again_when_the_patch_is_applied_to_a_loose_fo
 }
 
 #[test]
+fn a_patch_file_swapped_while_it_is_verified_is_not_what_gets_applied_to_a_loose_folder() {
+    let t = TempDir::new("l3-loose");
+    let l = world(&t);
+    let patch = make_patch(&t.path().join("p"), &[("Item/Item.SData", b"signed item data")], &[], "");
+    let (secret, public) = shaiya_patch::sign::keygen();
+    let key = VerifyKey { public_hex: public, check_version: 3 };
+    shaiya_patch::sign::sign_file(&secret, 3, &patch, None, shaiya_core::fs::Existing::Overwrite, &Job::silent()).unwrap();
+    let other = make_patch(&t.path().join("p2"), &[("Item/Item.SData", b"swapped in!")], &[], "");
+    // the file at the path is replaced right after the signature check started: the old code opened the path a second time to read it
+    let swapped = std::cell::Cell::new(false);
+    let progress = shaiya_core::FnProgress::new(|_, _| {
+        if !swapped.replace(true) {
+            fs::rename(&other, &patch).unwrap();
+        }
+    });
+    let job = Job::new(&progress, shaiya_core::Cancel::new());
+    let r = apply_loose_signed(&patch, &l, &opts(), &ok, Some(&key), &job);
+    assert!(swapped.get(), "the swap ran");
+    r.unwrap();
+    assert_eq!(fs::read(l.data.join("Item/Item.SData")).unwrap(), b"signed item data", "the verified bytes were applied");
+}
+
+#[test]
 fn a_loose_file_of_a_patch_needs_a_folder_the_data_folder_has() {
     let t = TempDir::new("w17-patch-install");
     let l = world(&t);

@@ -8,7 +8,9 @@
 //! remove converted media (a `remove.txt` line for `Sound/x.wav` included) refuses the whole patch with the list (the check of
 //! `loose_edit::plan`).
 
-use super::{checked_loose, loose_entries, open_zip, read_files, read_index, read_removals, VerifyKey};
+use super::{checked_loose, loose_entries, open_checked, read_files_in, read_index, read_removals, VerifyKey};
+use std::fs::File;
+use zip::ZipArchive;
 use shaiya_archive::loose::LooseLayout;
 use shaiya_archive::loose_edit::{self, FormatCheck, LooseChange, LooseOptions, LooseReport, LoosePlan, LoosePut, MAX_CHANGE_BYTES, MAX_CHANGE_FILES, MAX_PUT_BYTES};
 use shaiya_core::{Error, Job, Result};
@@ -28,11 +30,22 @@ fn problems(list: Vec<String>) -> Error {
 /// Reads a patch into a change for `layout` (nothing is written): the sizes are checked against the limits of one change before any file
 /// is read, and every file the patch lists must have been read.
 pub fn change_of(patch: &Path, layout: &LooseLayout, job: &Job) -> Result<LoosePatch> {
-    let mut z = open_zip(patch)?;
-    let idx = read_index(&mut z)?;
-    let loose = checked_loose(patch, &mut z)?;
-    let removals = read_removals(&mut z)?;
-    let sizes: Vec<(String, u64)> = idx.files().into_iter().map(|(p, e)| (p, e.length as u64)).chain(loose_entries(&mut z).into_iter().map(|(_, n, s)| (n, s))).collect();
+    change_of_signed(patch, layout, None, job)
+}
+
+/// [`change_of`] that first requires the patch's `<patch>.sig` to verify with `key`, against the very handle the change is read from: the
+/// bytes in the change are the bytes that were verified, whatever happens to the file afterwards.
+pub fn change_of_signed(patch: &Path, layout: &LooseLayout, key: Option<&VerifyKey>, job: &Job) -> Result<LoosePatch> {
+    let mut z = open_checked(patch, key, job)?;
+    change_in(&mut z, patch, layout, job)
+}
+
+fn change_in(z: &mut ZipArchive<File>, patch: &Path, layout: &LooseLayout, job: &Job) -> Result<LoosePatch> {
+    let z = &mut *z;
+    let idx = read_index(z)?;
+    let loose = checked_loose(patch, z)?;
+    let removals = read_removals(z)?;
+    let sizes: Vec<(String, u64)> = idx.files().into_iter().map(|(p, e)| (p, e.length as u64)).chain(loose_entries(z).into_iter().map(|(_, n, s)| (n, s))).collect();
     let mut list: Vec<String> = Vec::new();
     if sizes.len() + removals.len() > MAX_CHANGE_FILES {
         return Err(Error::Refused(format!("the patch holds {} files; a change may hold at most {MAX_CHANGE_FILES}", sizes.len() + removals.len())));
@@ -63,7 +76,7 @@ pub fn change_of(patch: &Path, layout: &LooseLayout, job: &Job) -> Result<LooseP
         puts.push(LoosePut { rel: path.to_string(), bytes: bytes.to_vec() });
     };
     job.stage("reading the patch");
-    read_files(patch, MAX_PUT_BYTES, &|_| true, &mut visit, job)?;
+    read_files_in(z, patch, MAX_PUT_BYTES, &|_| true, &mut visit, job)?;
     // files of length 0 are not handed out by the reader: they are puts of no bytes
     for (name, size) in &sizes {
         if *size == 0 && !seen.iter().any(|s| s == name) {
@@ -91,7 +104,12 @@ pub fn change_of(patch: &Path, layout: &LooseLayout, job: &Job) -> Result<LooseP
 
 /// The checked plan of a patch for a loose folder, nothing written (for a dry run and a confirmation).
 pub fn plan_loose(patch: &Path, layout: &LooseLayout, check: FormatCheck<'_>, job: &Job) -> Result<(LoosePlan, Vec<String>)> {
-    let p = change_of(patch, layout, job)?;
+    plan_loose_signed(patch, layout, check, None, job)
+}
+
+/// [`plan_loose`] that first requires the patch's `<patch>.sig` to verify with `key`; the plan holds the bytes read from the verified handle.
+pub fn plan_loose_signed(patch: &Path, layout: &LooseLayout, check: FormatCheck<'_>, key: Option<&VerifyKey>, job: &Job) -> Result<(LoosePlan, Vec<String>)> {
+    let p = change_of_signed(patch, layout, key, job)?;
     Ok((loose_edit::plan(layout, p.change, check)?, p.missing))
 }
 
@@ -101,17 +119,11 @@ pub fn apply_loose(patch: &Path, layout: &LooseLayout, opts: &LooseOptions, chec
     apply_loose_signed(patch, layout, opts, check, None, job)
 }
 
-/// [`apply_loose`] that first requires the patch's `<patch>.sig` to verify with `key` (nothing is read from the folder when it does not): the
-/// same check `apply_with` makes for an archive client, made again at apply time so a patch file swapped after a verify step is refused.
+/// [`apply_loose`] that first requires the patch's `<patch>.sig` to verify with `key` (nothing is read from the folder when it does not). The
+/// patch file is opened once: the signature is checked against that handle and the change is read from it, so a patch file swapped after
+/// the check is not what gets applied.
 pub fn apply_loose_signed(patch: &Path, layout: &LooseLayout, opts: &LooseOptions, check: FormatCheck<'_>, key: Option<&VerifyKey>, job: &Job) -> Result<LooseReport> {
-    if let Some(k) = key {
-        crate::sign::verify_file(&k.public_hex, k.check_version, patch, None, job).map_err(|e| match e {
-            Error::Cancelled => Error::Cancelled,
-            Error::Refused(m) => Error::Refused(m),
-            other => Error::Refused(format!("signature check failed for {}: {other}", patch.display())),
-        })?;
-    }
-    let (plan, _) = plan_loose(patch, layout, check, job)?;
+    let (plan, _) = plan_loose_signed(patch, layout, check, key, job)?;
     let mut o = opts.clone();
     o.patch = true;
     if o.label.is_empty() {

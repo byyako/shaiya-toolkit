@@ -419,6 +419,33 @@ fn a_required_signature_is_checked_before_anything_is_written() {
 }
 
 #[test]
+fn a_patch_file_swapped_while_it_is_verified_is_not_what_gets_applied() {
+    let t = TempDir::new("p-l3");
+    let c = t.path().join("c");
+    client_in(&c);
+    let p = make_patch(t.path(), "ps0109.patch", b"signed item data");
+    let (secret, public) = sign::keygen();
+    sign::sign_file(&secret, 3, &p, None, Existing::Refuse, &Job::silent()).unwrap();
+    let other_dir = t.path().join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other = make_patch(&other_dir, "ps0109.patch", b"swapped in!!!!!!");
+    let mut o = opts(&c.join(journal::DEFAULT_DIR));
+    o.require_signature = Some(VerifyKey { public_hex: public, check_version: 3 });
+    // the file at the path is replaced right after the signature check started: the old code opened the path a second time to read it
+    let swapped = std::cell::Cell::new(false);
+    let progress = shaiya_core::FnProgress::new(|_, _| {
+        if !swapped.replace(true) {
+            fs::rename(&other, &p).unwrap();
+        }
+    });
+    let job = Job::new(&progress, shaiya_core::Cancel::new());
+    let r = apply_with(&p, &c, &o, &job);
+    assert!(swapped.get(), "the swap ran");
+    r.unwrap();
+    assert_eq!(Archive::open(&c).unwrap().read("item/item.sdata").unwrap(), b"signed item data", "the verified bytes were applied");
+}
+
+#[test]
 fn building_with_signing_writes_a_verifying_sig_and_refuses_to_replace_it() {
     let t = TempDir::new("p-buildsign");
     let files = t.path().join("files");

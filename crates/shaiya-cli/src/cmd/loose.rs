@@ -355,7 +355,8 @@ struct What<'a> {
     label: &'a str,
     patch: bool,
     dry_run: bool,
-    /// The patch file and the key its signature must verify with, checked again right before the write.
+    /// The patch file and the key its signature must verify with, checked again right before the write (an extra check that the file is
+    /// still the signed one; the plan itself was read from the verified handle).
     signed: Option<(&'a Path, shaiya_patch::VerifyKey)>,
 }
 
@@ -415,10 +416,8 @@ fn apply_cmd(ctx: &Ctx, a: &ApplyArgs, job: &Job) -> Result<i32> {
     let layout = client_layout(ctx, &a.client, a.common.backups.as_deref())?;
     own_backups(ctx, &layout)?;
     let key = super::patch::key_of(&a.key, &a.public_hex, a.check_version)?;
-    if let Some(k) = &key {
-        verify_signature(&a.patch, k, job)?;
-    }
-    let (plan, missing) = shaiya_patch::loose::plan_loose(&a.patch, &layout, &check_fn, job)?;
+    // the signature is checked against the handle the plan is read from, so the bytes that are applied are the bytes that were verified
+    let (plan, missing) = shaiya_patch::loose::plan_loose_signed(&a.patch, &layout, &check_fn, key.as_ref(), job)?;
     for m in &missing {
         note(ctx, &format!("note: remove {m}: not in the data folder, left out"));
     }

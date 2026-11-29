@@ -161,6 +161,18 @@ pub fn verify_file(public_hex: &str, check_version: u32, file: &Path, name: Opti
     verify(public_hex, check_version, &name_for(file, name), &digest, &sig)
 }
 
+/// [`verify_file`] on a file that is already open: its signature file is read, `file` is hashed from its current position (the start) and
+/// left at its end. The caller reads the patch through the same handle afterwards, so what was verified is what is used.
+pub fn verify_open(public_hex: &str, check_version: u32, file: &mut std::fs::File, path: &Path, name: Option<&str>, job: &Job) -> Result<()> {
+    let sig_path = signature_path(path);
+    if !sig_path.is_file() {
+        return Err(Error::Refused(format!("signature file {} not found", sig_path.display())));
+    }
+    let sig = read_hex_file(&sig_path, 128, "signature file")?;
+    let digest = shaiya_core::hash::sha256_open(file, path, job)?;
+    verify(public_hex, check_version, &name_for(path, name), &digest, &sig)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
