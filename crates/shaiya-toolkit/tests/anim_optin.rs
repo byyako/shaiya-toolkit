@@ -90,3 +90,20 @@ fn one_file_per_rig_builds_its_full_preview() {
         }
     }
 }
+
+#[test]
+fn timing_of_one_full_rerender_in_a_new_view() {
+    let Some(a) = client() else { return };
+    let visible = a.index().visible();
+    let pick = visible.iter().find(|f| f.path.to_ascii_lowercase().starts_with("character/") && is_ani(&f.path) && f.path.contains("_000_")).expect("an .ANI");
+    let data = a.read_entry(pick.entry).unwrap();
+    let cache = MeshInfoCache::default();
+    let tex = TextureIndexCache::default();
+    for turn in [0.0f32, 10.0, 20.0] {
+        let look = Look { view: shaiya_clientdata::render::View { yaw_deg: 35.0 + turn, ..Default::default() }, ..Look::default() };
+        let t = std::time::Instant::now();
+        let p = anim_preview(&a, &data, &pick.path, &MeshChoice::Default, &cache, &tex, &look, &Job::silent()).unwrap();
+        let n = if let PreviewData::Anim { frames, .. } = &p { frames.frames.len() } else { 0 };
+        println!("TIMING {}: view turn {turn}: {n} frames in {:?}", pick.path, t.elapsed());
+    }
+}

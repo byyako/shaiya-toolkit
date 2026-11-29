@@ -6,6 +6,49 @@ use crate::preview_controls::PreviewControls;
 use egui::{Color32, RichText, Stroke, TextureHandle};
 use shaiya_ui::theme::Pal;
 
+/// The one texture of the frame on screen: the frame it shows and, when that picture came from a render in a new view, which render and
+/// what the picture and its bone points are (kept for "Save frame as PNG..." and the bones).
+pub struct AnimTex {
+    pub handle: TextureHandle,
+    pub idx: usize,
+    pub live: Option<LiveShot>,
+}
+
+/// A picture of a live set held by the texture.
+pub struct LiveShot {
+    pub id: u64,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub bones: Vec<[f32; 2]>,
+}
+
+/// What the picture area does for the player's frame `idx` in this frame of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Show {
+    /// Keep the picture that is up (the new render has nothing nearer yet; a picture is never taken away).
+    Hold,
+    /// The frame of the data on screen (the old view).
+    Old(usize),
+    /// A frame of the live render `id`.
+    Live { id: u64, index: usize },
+}
+
+/// Chooses what to show. `old_ready`: the data has a picture for `idx`. `live`: the id of the render in progress and the drawn frame
+/// nearest to `idx` (`None` while it has drawn none). `held`: the picture the texture holds, as (render id if it came from one, frame).
+pub fn choose_show(idx: usize, old_ready: bool, live: Option<(u64, Option<usize>)>, held: Option<(Option<u64>, usize)>) -> Show {
+    if let Some((id, Some(index))) = live {
+        return if held == Some((Some(id), index)) { Show::Hold } else { Show::Live { id, index } };
+    }
+    match held {
+        // a picture of a new view that is up stays up until the next one is drawn
+        Some((Some(_), _)) if live.is_some() => Show::Hold,
+        Some((None, i)) if i == idx => Show::Hold,
+        _ if old_ready => Show::Old(idx),
+        _ => Show::Hold,
+    }
+}
+
 /// Key units per second of an `.ANI` (fixed). A `.VANI` plays one step per `frame_ms`, a framed `.3DO` at its own rate: see `AnimPlayer::rate`.
 pub const KEYS_PER_SECOND: f32 = 30.0;
 
@@ -106,7 +149,7 @@ pub fn time_text_at(unit: &str, rate: f32, t: f32, end_key: i32) -> String {
 
 /// Draws an `Anim` preview. Returns true when the person chose another mesh (`mesh` already holds the choice; the caller restarts the
 /// preview with it). `tex` holds the one texture of the frame on screen and the frame it shows.
-pub(crate) fn draw(ui: &mut egui::Ui, pal: &Pal, player: &mut AnimPlayer, data: &PreviewData, tex: &mut Option<(usize, TextureHandle)>, mesh: &mut MeshChoice, ctl: &mut PreviewControls) -> bool {
+pub(crate) fn draw(ui: &mut egui::Ui, pal: &Pal, player: &mut AnimPlayer, data: &PreviewData, tex: &mut Option<AnimTex>, mesh: &mut MeshChoice, ctl: &mut PreviewControls) -> bool {
     let PreviewData::Anim { header, issues, bones, end_key, frames, mesh_choices, notes, rate, unit, .. } = data else { return false };
     player.rate = *rate;
     player.discrete = *unit != "key";
@@ -200,33 +243,55 @@ pub(crate) fn draw(ui: &mut egui::Ui, pal: &Pal, player: &mut AnimPlayer, data: 
     let scale = (ui.available_width() / frames.width.max(1) as f32).floor().clamp(1.0, 2.0);
     let size = egui::vec2(frames.width as f32, frames.height as f32) * scale;
     let idx = player.frame_index(frames.step, n);
-    ctl.buttons(ui, !frames.frames.get(idx).is_none_or(|f| f.is_empty()));
+    let old_ready = !frames.frames.get(idx).is_none_or(|f| f.is_empty());
+    ctl.buttons(ui, old_ready || tex.is_some());
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     ctl.input(ui, &resp);
     let clip = ui.painter().with_clip_rect(rect);
     clip.rect_filled(rect, 0.0, Color32::from_gray(40));
-    // a zoom that waits for its new pictures scales the one on screen about its centre
-    let shown = ctl.pending_scale();
-    let img_rect = if shown == 1.0 { rect } else { egui::Rect::from_center_size(rect.center(), rect.size() * shown) };
-    if let Some(rgba) = frames.frames.get(idx) {
-        // built only when uploaded (a frame change), not on every repaint
-        let img = || egui::ColorImage::from_rgba_unmultiplied([frames.width, frames.height], rgba);
-        match tex {
-            Some((shown, handle)) => {
-                if *shown != idx {
-                    handle.set(img(), egui::TextureOptions::LINEAR);
-                    *shown = idx;
-                }
-            }
-            None => *tex = Some((idx, ctx.load_texture("anim-frame", img(), egui::TextureOptions::LINEAR))),
+    // a render in a new view (after a turn or a zoom) hands over its pictures as they are drawn; until the first one is in, the picture
+    // of the old view stays up
+    let live = ctl.live.clone();
+    let held = tex.as_ref().map(|t| (t.live.as_ref().map(|l| l.id), t.idx));
+    let show = choose_show(idx, old_ready, live.as_ref().map(|l| (l.id(), l.pick(idx))), held);
+    // built only when uploaded (a frame change), not on every repaint
+    let put = |tex: &mut Option<AnimTex>, img: egui::ColorImage, index: usize, shot: Option<LiveShot>| match tex {
+        Some(t) => {
+            t.handle.set(img, egui::TextureOptions::LINEAR);
+            t.idx = index;
+            t.live = shot;
         }
-        if let Some((_, handle)) = tex {
-            clip.image(handle.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        None => *tex = Some(AnimTex { handle: ctx.load_texture("anim-frame", img, egui::TextureOptions::LINEAR), idx: index, live: shot }),
+    };
+    match show {
+        Show::Hold => {}
+        Show::Old(i) => {
+            if let Some(rgba) = frames.frames.get(i) {
+                put(tex, egui::ColorImage::from_rgba_unmultiplied([frames.width, frames.height], rgba), i, None);
+            }
+        }
+        Show::Live { id, index } => {
+            if let Some((l, p)) = live.as_ref().and_then(|l| Some((l, l.picture(index)?))) {
+                ctl.shown = l.view;
+                let img = egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.rgba);
+                put(tex, img, index, Some(LiveShot { id, width: p.width, height: p.height, rgba: p.rgba, bones: p.bones }));
+            }
         }
     }
+    // the scale is read after the upload: a picture of the new view is not scaled
+    let shown = ctl.pending_scale();
+    let img_rect = if shown == 1.0 { rect } else { egui::Rect::from_center_size(rect.center(), rect.size() * shown) };
+    if let Some(t) = tex {
+        clip.image(t.handle.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
     if player.show_bones && !frames.parents.is_empty() {
-        if let Some(points) = frames.bones.get(idx) {
-            let to_screen = |p: [f32; 2]| egui::pos2(rect.min.x + p[0] / shaiya_clientdata::render::PREVIEW_SIZE[0] * size.x, rect.min.y + p[1] / shaiya_clientdata::render::PREVIEW_SIZE[1] * size.y);
+        let points = match tex {
+            Some(AnimTex { live: Some(l), .. }) => Some(&l.bones),
+            Some(t) => frames.bones.get(t.idx),
+            None => frames.bones.get(idx),
+        };
+        if let Some(points) = points {
+            let to_screen = |p: [f32; 2]| egui::pos2(img_rect.min.x + p[0] / shaiya_clientdata::render::PREVIEW_SIZE[0] * img_rect.width(), img_rect.min.y + p[1] / shaiya_clientdata::render::PREVIEW_SIZE[1] * img_rect.height());
             let line = Stroke::new(1.5, Color32::from_rgb(255, 200, 60));
             for (i, p) in points.iter().enumerate() {
                 if !(p[0].is_finite() && p[1].is_finite()) {
@@ -305,6 +370,28 @@ fn bones_table(ui: &mut egui::Ui, bones: &[AnimBoneRow]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_on_screen_is_never_taken_away_while_a_new_view_is_drawn() {
+        // no live render: the frame of the data, kept while it is the one on screen
+        assert_eq!(choose_show(4, true, None, None), Show::Old(4));
+        assert_eq!(choose_show(4, true, None, Some((None, 4))), Show::Hold);
+        assert_eq!(choose_show(5, true, None, Some((None, 4))), Show::Old(5));
+        assert_eq!(choose_show(5, false, None, None), Show::Hold, "nothing to show yet");
+        // a live render that has drawn nothing: the old view goes on playing, so the picture is there and moves
+        assert_eq!(choose_show(5, true, Some((7, None)), Some((None, 4))), Show::Old(5));
+        assert_eq!(choose_show(4, true, Some((7, None)), Some((None, 4))), Show::Hold);
+        // the first new picture replaces the old one at once
+        assert_eq!(choose_show(4, true, Some((7, Some(4))), Some((None, 4))), Show::Live { id: 7, index: 4 });
+        // a drawn frame near the play position stands in; the same one is not uploaded twice
+        assert_eq!(choose_show(9, true, Some((7, Some(4))), Some((Some(7), 3))), Show::Live { id: 7, index: 4 });
+        assert_eq!(choose_show(9, true, Some((7, Some(4))), Some((Some(7), 4))), Show::Hold);
+        // a newer render that has drawn nothing yet keeps the picture of the earlier one up (no flash back to the old view)
+        assert_eq!(choose_show(9, true, Some((8, None)), Some((Some(7), 4))), Show::Hold);
+        assert_eq!(choose_show(9, true, Some((8, Some(9))), Some((Some(7), 4))), Show::Live { id: 8, index: 9 });
+        // a render that was cancelled and left no live set: the data's frames come back
+        assert_eq!(choose_show(9, true, None, Some((Some(7), 4))), Show::Old(9));
+    }
 
     #[test]
     fn advance_is_30_keys_per_second() {

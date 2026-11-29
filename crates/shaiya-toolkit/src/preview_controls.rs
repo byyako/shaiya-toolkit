@@ -1,7 +1,7 @@
 //! The mouse controls of a model preview and "Save frame as PNG...": dragging turns the view (yaw by x, pitch by y), the wheel zooms,
 //! a double click or "Reset view" returns to the default view. The pictures are made on the preview worker, so a drag or a wheel only
 //! changes the view numbers; when the drag ends (or one frame after the last wheel event) the preview is made again with the new view, and
-//! the picture on screen is scaled meanwhile. The PNG is encoded and written on a task worker, outside every client folder.
+//! the picture on screen is scaled meanwhile (it is never taken away: see `anim_live` for how the new pictures arrive). The PNG is encoded and written on a task worker, outside every client folder.
 
 use crate::ToolkitSettings;
 use shaiya_clientdata::render::View;
@@ -90,6 +90,8 @@ pub struct PreviewControls {
     pub ctl: ViewControl,
     /// The view the picture on screen was made with.
     pub shown: View,
+    /// The pictures a render in the new view has drawn so far (set while the preview is made again after a turn or a zoom).
+    pub live: Option<std::sync::Arc<crate::anim_live::LiveFrames>>,
     save_wanted: bool,
     armed: bool,
     saving: Option<(PathBuf, TaskHandle<()>)>,
@@ -97,7 +99,7 @@ pub struct PreviewControls {
 
 impl Default for PreviewControls {
     fn default() -> Self {
-        PreviewControls { ctl: ViewControl::new(View::DEFAULT), shown: View::DEFAULT, save_wanted: false, armed: false, saving: None }
+        PreviewControls { ctl: ViewControl::new(View::DEFAULT), shown: View::DEFAULT, live: None, save_wanted: false, armed: false, saving: None }
     }
 }
 
@@ -106,6 +108,7 @@ impl PreviewControls {
     pub fn load(&mut self, view: View) {
         self.ctl = ViewControl::new(view);
         self.shown = self.ctl.view;
+        self.live = None;
     }
 
     pub fn take_save(&mut self) -> bool {

@@ -43,6 +43,66 @@ pub struct Client {
     /// Keys of the entry that this version does not know (a newer version wrote them): kept and written back as they were.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
+    /// Set when the entry in `shared.json` could not be read as a client: the list still shows it (with the reason), no tool opens or
+    /// changes it, and it is written back exactly as it was read. Never part of the file.
+    #[serde(skip)]
+    pub damaged: Option<Damaged>,
+}
+
+/// An entry of the clients list that does not read as a client, and the text it was read from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Damaged {
+    /// A plain sentence: what is wrong with the entry.
+    pub reason: String,
+    pub raw: Value,
+}
+
+impl Client {
+    /// A client entry of `shared.json` read value by value: an entry that is not an object, has a value of the wrong type, or has no name or
+    /// folder path is a damaged client (named from what can be read of it), not an error of the whole file.
+    pub fn from_value(v: &Value, position: usize) -> Client {
+        let reason = match serde_json::from_value::<Client>(v.clone()) {
+            Ok(_) if v.get("name").is_none() => Some("it has no name".to_string()),
+            Ok(c) if c.path.trim().is_empty() => Some("it has no folder path".to_string()),
+            Ok(c) => return c,
+            Err(e) => Some(format!("a value in it is not what this version expects ({e})")),
+        };
+        let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let name = Some(text("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("(unreadable entry {})", position + 1));
+        let reason = format!("this entry cannot be read: {}. It is kept in shared.json as it is and is not opened or changed", reason.unwrap_or_default());
+        Client {
+            name,
+            path: text("path"),
+            kind: shaiya_core::config::ClientKind::Other("unreadable".to_string()),
+            damaged: Some(Damaged { reason, raw: v.clone() }),
+            ..Client::default()
+        }
+    }
+
+    /// The value written to `shared.json` for this entry: the text it was read from when it is damaged.
+    pub fn to_value(&self) -> Value {
+        match &self.damaged {
+            Some(d) => d.raw.clone(),
+            None => serde_json::to_value(self).unwrap_or(Value::Null),
+        }
+    }
+}
+
+fn clients_in<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Client>, D::Error> {
+    let raw = Value::deserialize(d)?;
+    Ok(match raw {
+        Value::Array(a) => a.iter().enumerate().map(|(i, v)| Client::from_value(v, i)).collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn clients_out<S: serde::Serializer>(clients: &[Client], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(clients.len()))?;
+    for c in clients {
+        seq.serialize_element(&c.to_value())?;
+    }
+    seq.end()
 }
 
 /// `shared.json`: what every toolkit program shares.
@@ -55,6 +115,7 @@ pub struct Shared {
     pub ui_scale: f32,
     /// A font file for CJK text (overrides the system probe).
     pub extra_font: Option<String>,
+    #[serde(deserialize_with = "clients_in", serialize_with = "clients_out")]
     pub clients: Vec<Client>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -69,7 +130,6 @@ impl Default for Shared {
 impl Shared {
     fn sanitised(mut self) -> Shared {
         self.ui_scale = if self.ui_scale.is_finite() { self.ui_scale.clamp(0.5, 3.0) } else { 1.0 };
-        self.clients.retain(|c| !c.path.trim().is_empty());
         self
     }
 }
@@ -422,6 +482,29 @@ mod tests {
         assert_eq!(s.sanitised().ui_scale, 3.0);
         let s: Shared = serde_json::from_str(r#"{"ui_scale": 0.1}"#).unwrap();
         assert_eq!(s.sanitised().ui_scale, 0.5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unreadable_client_entry_is_kept_and_marked_and_the_rest_loads() {
+        let d = std::env::temp_dir().join(format!("shaiya-ui-l1-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("shared.json");
+        let text = r#"{"theme": "light", "ui_scale": 1.5, "clients": [{"name": "a", "path": 5}, {"name": "ok", "path": "Z:/ok"}, 7, {"path": "Z:/noname"}, {"name": "empty", "path": " "}, {"name": "k", "path": "Z:/k", "kind": ["x"]}]}"#;
+        std::fs::write(&p, text).unwrap();
+        let (shared, base) = load_shared(&p);
+        assert_eq!((shared.theme, shared.ui_scale), (Theme::Light, 1.5), "one bad entry does not reset the other settings");
+        let names: Vec<&str> = shared.clients.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "ok", "(unreadable entry 3)", "(unreadable entry 4)", "empty", "k"]);
+        let bad: Vec<bool> = shared.clients.iter().map(|c| c.damaged.is_some()).collect();
+        assert_eq!(bad, [true, false, true, true, true, true]);
+        assert!(shared.clients[0].damaged.as_ref().unwrap().reason.starts_with("this entry cannot be read"));
+        assert!(shared.clients.iter().filter(|c| c.damaged.is_some()).all(|c| !c.kind.is_supported()), "no tool opens or changes a damaged entry");
+        // written back exactly as read
+        save_shared(&p, &shared, &base).unwrap();
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let orig: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(back["clients"], orig["clients"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

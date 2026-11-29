@@ -112,6 +112,9 @@ pub fn version_numbers(dir: &Path) -> (Option<u32>, Option<u32>) {
 
 /// The sentence for a saved entry of a kind this version does not know.
 pub fn unsupported_text(c: &Client) -> String {
+    if let Some(d) = &c.damaged {
+        return d.reason.clone();
+    }
     format!("kind {:?}: made by a newer version; it is kept in the list as it is and is not opened or changed", c.kind.as_str())
 }
 
@@ -125,6 +128,7 @@ fn to_ui(c: &ClientFolder) -> Client {
         data: c.data.as_ref().map(|p| p.display().to_string()),
         backups: c.backups.as_ref().map(|p| p.display().to_string()),
         extra: c.extra.clone(),
+        damaged: None,
     }
 }
 
@@ -282,13 +286,25 @@ pub fn update(shell: &mut Shell, f: &mut dyn FnMut(&mut Vec<ClientFolder>) -> Re
     let list = match data_root(shell) {
         Some(root) => config::update_clients(&root, f)?,
         None => {
-            let mut list: Vec<ClientFolder> = shell.shared().clients.iter().map(from_ui).collect();
+            let mut list: Vec<ClientFolder> = shell.shared().clients.iter().filter(|c| c.damaged.is_none()).map(from_ui).collect();
             f(&mut list)?;
             list
         }
     };
-    shell.shared_mut().clients = list.iter().map(to_ui).collect();
+    let damaged: Vec<Client> = shell.shared().clients.iter().filter(|c| c.damaged.is_some()).cloned().collect();
+    let mut ui: Vec<Client> = list.iter().map(to_ui).collect();
+    ui.extend(match data_root(shell) {
+        Some(root) => damaged_on_disk(&root),
+        None => damaged,
+    });
+    shell.shared_mut().clients = ui;
     Ok(())
+}
+
+/// The entries of `<root>/shared.json` that do not read as clients, in file order (the list shows them with the reason; they are never
+/// opened or changed and `update_clients` writes them back as they were).
+fn damaged_on_disk(root: &Path) -> Vec<Client> {
+    shaiya_ui::settings::load_shared(&root.join("shared.json")).0.clients.into_iter().filter(|c| c.damaged.is_some()).collect()
 }
 
 /// Adds a client folder: the name per `validate_client_name`; the folder holds `data.sah`, or it is a loose data folder (then it is saved as a
@@ -382,7 +398,8 @@ pub fn set_note(shell: &mut Shell, name: &str, note: &str) -> Result<()> {
 pub fn reload(shell: &mut Shell) {
     if let Some(root) = data_root(shell) {
         if let Ok(list) = config::load_clients(&root) {
-            let ui: Vec<Client> = list.iter().map(to_ui).collect();
+            let mut ui: Vec<Client> = list.iter().map(to_ui).collect();
+            ui.extend(damaged_on_disk(&root));
             if ui != shell.shared().clients {
                 shell.shared_mut().clients = ui;
             }
@@ -699,7 +716,7 @@ impl ClientsUi {
                         ui.vertical(|ui| {
                             ui.label(shown_path);
                             if let Some(u) = &st.unsupported {
-                                ui.label(RichText::new(format!("unsupported: {u}")).color(pal.warning));
+                                ui.label(RichText::new(if c.damaged.is_some() { u.clone() } else { format!("unsupported: {u}") }).color(pal.warning));
                             } else if let Some(l) = &st.loose {
                                 ui.label(RichText::new(format!("found, loose folder: {l}")).color(pal.weak));
                                 match &st.loose_read_only {
@@ -735,17 +752,18 @@ impl ClientsUi {
                             if ui.add_enabled(st.found, egui::Button::new("Health...")).on_hover_text(if st.loose.is_some() { "Look at unreadable files, files that fail their reader, model textures found nowhere and an unfinished change; nothing is changed unless you confirm a recovery" } else { "Look at leftovers, dead space and unfinished changes; nothing is changed until you confirm a clean-up" }).clicked() {
                                 health_for = Some(c.name.clone());
                             }
-                            if ui.button("Rename...").clicked() {
+                            let editable = c.damaged.is_none();
+                            if ui.add_enabled(editable, egui::Button::new("Rename...")).clicked() {
                                 edit = Some((c.name.clone(), EditKind::Rename));
                             }
-                            if ui.button("Edit note...").clicked() {
+                            if ui.add_enabled(editable, egui::Button::new("Edit note...")).clicked() {
                                 edit = Some((c.name.clone(), EditKind::Note));
                             }
                             let swap_btn = ui.add_enabled(st.found && st.loose.is_none() && queued_of(&c.path) == 0 && !multi_locked, egui::Button::new("Use another archive pair...")).on_hover_text(if st.loose.is_some() { "a loose folder has no archive" } else if queued_of(&c.path) > 0 { SWAP_BLOCKED_HOVER } else { "Swap in another data.sah/data.saf; the current pair is kept" });
                             if lock_hover(swap_btn, multi_locked).clicked() {
                                 swap_for = Some((c.name.clone(), PathBuf::from(&c.path)));
                             }
-                            if ui.button("Remove from list").on_hover_text("The files are not touched").clicked() {
+                            if ui.add_enabled(editable, egui::Button::new("Remove from list")).on_hover_text(if editable { "The files are not touched" } else { "Fix or delete this entry in shared.json" }).clicked() {
                                 remove = Some(c.name.clone());
                             }
                         });
@@ -992,6 +1010,9 @@ pub fn queued_label(label: String, queued: usize) -> String {
 /// path, or under `--shot` the name, so that the name is not repeated).
 pub fn picker_label(c: &Client, shown: &str, found: bool) -> String {
     let mut line = if shown == c.name { c.name.clone() } else { format!("{}  ({shown})", c.name) };
+    if c.damaged.is_some() {
+        return format!("{line} - cannot be read (see Manage client folders)");
+    }
     if !c.kind.is_supported() {
         return format!("{line} - unsupported (made by a newer version)");
     }

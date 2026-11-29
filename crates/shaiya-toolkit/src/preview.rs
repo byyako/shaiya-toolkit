@@ -453,7 +453,8 @@ pub fn anim_preview(src: &dyn FileSource, data: &[u8], path: &str, mesh: &MeshCh
         tex = preview_tex::for_meshes(src, &built.0, &paths, job).ok_or_else(|| shaiya_clientdata::Error::Archive("cancelled".into()))?;
     }
     let meshes: Vec<(&shaiya_clientdata::mesh3dc::C3dcMesh, Option<usize>)> = parsed.iter().zip(&tex.per_mesh).flat_map(|((_, c), t)| c.meshes.iter().map(move |m| (m, *t))).collect();
-    let frames = shaiya_clientdata::render::anim_frames_with(&ani, &meshes, &tex.textures, &tex.alpha, look.view, &mut || job.check().is_err()).ok_or_else(|| shaiya_clientdata::Error::Archive("cancelled".into()))?;
+    let mut feed = crate::anim_live::Feed(look.live.as_deref());
+    let frames = shaiya_clientdata::render::anim_frames_live(&ani, &meshes, &tex.textures, &tex.alpha, look.view, look.start, &mut feed, &mut || job.check().is_err()).ok_or_else(|| shaiya_clientdata::Error::Archive("cancelled".into()))?;
 
     let mut notes = Vec::new();
     if !look.textured && !parsed.is_empty() {
