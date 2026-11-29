@@ -247,20 +247,29 @@ impl Journal {
     }
 }
 
-/// Creates `root/<stamp>-<slug>/` (a counter is added when the folder exists) and returns its path.
+/// Creates `root/<stamp>-<NNNN>-<slug>/` and returns its path. NNNN counts up within one stamp (one second), so folders made in the same
+/// second sort in the order they were made whatever their labels are. Journals of older versions (`<stamp>-<slug>`) stay readable; the
+/// chain of `data.sah` checksums orders those (see `chain_order`).
 pub(crate) fn create_dir(root: &Path, label: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(root).map_err(|e| Error::io(root, e))?;
-    let base = format!("{}-{}", utc_stamp(SystemTime::now()), slug(label));
-    for n in 1u32.. {
-        let name = if n == 1 { base.clone() } else { format!("{base}-{n}") };
-        let dir = root.join(&name);
+    let prefix = format!("{}-", utc_stamp(SystemTime::now()));
+    let mut seq = 0u32;
+    for e in std::fs::read_dir(root).map_err(|e| Error::io(root, e))?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // only a four-digit counter counts; a label that starts with digits is not one
+        if let Some(n) = name.strip_prefix(&prefix).and_then(|r| r.split('-').next()).filter(|d| d.len() == 4).and_then(|d| d.parse::<u32>().ok()) {
+            seq = seq.max(n);
+        }
+    }
+    for n in seq.saturating_add(1)..=u32::MAX {
+        let dir = root.join(format!("{prefix}{n:04}-{}", slug(label)));
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(Error::io(&dir, e)),
         }
     }
-    unreachable!()
+    Err(Error::Refused(format!("{} holds a journal folder numbered {}: no number is left for a new one", root.display(), u32::MAX)))
 }
 
 pub(crate) fn new_journal(dir: &Path, kind: &str, label: &str, files: &ClientFiles, sah_sha256: (&str, &str), saf_len: (u64, u64)) -> Journal {
@@ -564,7 +573,33 @@ fn read_all(root: &Path) -> Vec<Journal> {
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let mut v: Vec<Journal> = rd.flatten().map(|e| e.path()).filter(|p| is_journal_dir(p)).filter_map(|p| Journal::read(&p).ok()).collect();
     v.sort_by(|a, b| a.id.cmp(&b.id));
-    v
+    chain_order(v)
+}
+
+/// Puts journals made in the same second in the order they were applied. Folder names carry a stamp to the second, so older journals
+/// (`<stamp>-<slug>`) made in one second sort by their label, not by time. The `data.sah` checksums give the true order: a change whose
+/// `sah_sha256_before` is the `sah_sha256_after` of another one came after it. Within one stamp the journal that starts from a checksum
+/// no other remaining journal of the stamp ends in goes first; when that is not clear (no-op changes, a broken chain) the name order stays.
+fn chain_order(v: Vec<Journal>) -> Vec<Journal> {
+    let stamp = |j: &Journal| j.id.chars().take(16).collect::<String>();
+    let mut out = Vec::with_capacity(v.len());
+    let mut rest = v.into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let mut group = vec![first];
+        while rest.peek().is_some_and(|n| stamp(n) == stamp(&group[0])) {
+            group.extend(rest.next());
+        }
+        while group.len() > 1 {
+            // the earliest of what is left: no other one ends where it starts
+            let pick = (0..group.len()).find(|&i| {
+                group[i].sah_sha256_before != group[i].sah_sha256_after
+                    && !group.iter().enumerate().any(|(k, o)| k != i && o.sah_sha256_after == group[i].sah_sha256_before && o.sah_sha256_before != o.sah_sha256_after)
+            });
+            out.push(group.remove(pick.unwrap_or(0)));
+        }
+        out.append(&mut group);
+    }
+    out
 }
 
 /// The first backup path in the journal that could leave the journal folder, if any.
@@ -582,7 +617,9 @@ fn status(files: &ClientFiles, j: &Journal, all: &[Journal], force: bool) -> Rol
     if let Some(bad) = unsafe_backup(j) {
         return Rollback::Blocked(format!("the journal names an unsafe backup path ({bad:?}); nothing was changed"));
     }
-    if let Some(newer) = all.iter().filter(|o| o.id > j.id && o.state == State::Applied).map(|o| o.id.clone()).next_back() {
+    // `all` is in the order the changes were made (see `chain_order`); the ones after this one are newer
+    let at = all.iter().position(|o| o.dir == j.dir).map_or(all.len(), |i| i + 1);
+    if let Some(newer) = all[at.min(all.len())..].iter().filter(|o| o.state == State::Applied).map(|o| o.id.clone()).next_back() {
         return Rollback::Blocked(format!("roll back {newer} first"));
     }
     match hash_of(&files.sah) {
@@ -698,6 +735,20 @@ mod tests {
             ],
             state: State::Applied,
         }
+    }
+
+    #[test]
+    fn journal_folders_made_in_one_second_sort_in_the_order_they_were_made() {
+        let d = shaiya_testkit::TempDir::new("jdirs");
+        let mut made = Vec::new();
+        // labels that sort against the order of making; several in a row so that most share a second
+        for label in ["zzz", "aaa", "mmm", "bbb", "yyy", "ccc"] {
+            made.push(create_dir(d.path(), label).unwrap().file_name().unwrap().to_string_lossy().into_owned());
+        }
+        let mut sorted = made.clone();
+        sorted.sort();
+        assert_eq!(made, sorted, "{made:?}");
+        assert!(made[0].ends_with("-zzz") && made[1].ends_with("-aaa"), "{made:?}");
     }
 
     #[test]

@@ -229,6 +229,60 @@ fn rollback_is_blocked_after_other_changes_and_force_saves_changed_loose_files()
     assert_eq!(journal::list(&c, &root).unwrap().len(), 1);
 }
 
+/// Applies "zzz" and then "aaa" at once (the same second, almost surely) and returns the two journal folders in the order they were made.
+fn two_quick_changes(c: &Path, root: &Path) {
+    let first = EditPlan { puts: vec![put("a/one.txt", b"1", PutMode::AddOnly)], label: "zzz first".into(), ..EditPlan::default() };
+    let second = EditPlan { puts: vec![put("a/two.txt", b"2", PutMode::AddOnly)], label: "aaa second".into(), ..EditPlan::default() };
+    edit::apply_in_place(c, &first, &opts(root), &Job::silent()).unwrap();
+    edit::apply_in_place(c, &second, &opts(root), &Job::silent()).unwrap();
+}
+
+fn newest_first_rollback_works(c: &Path, root: &Path) {
+    let list = journal::list(c, root).unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list[0].0.label.starts_with("zzz") && list[1].0.label.starts_with("aaa"), "oldest first: {:?}", list.iter().map(|l| &l.0.label).collect::<Vec<_>>());
+    assert!(matches!(&list[0].1, Rollback::Blocked(w) if w.contains("roll back") && w.contains(&list[1].0.id)), "{:?}", list[0].1);
+    assert_eq!(list[1].1, Rollback::Possible);
+    let e = journal::rollback(c, &list[0].0.dir, false, &Job::silent()).unwrap_err();
+    assert!(e.to_string().contains("roll back"), "{e}");
+    journal::rollback(c, &list[1].0.dir, false, &Job::silent()).unwrap();
+    let list = journal::list(c, root).unwrap();
+    assert_eq!(list[0].1, Rollback::Possible, "{:?}", list[0].1);
+    journal::rollback(c, &list[0].0.dir, false, &Job::silent()).unwrap();
+}
+
+#[test]
+fn changes_made_in_the_same_second_roll_back_newest_first() {
+    let d = TempDir::new("sameSecond");
+    let c = d.path().join("c");
+    make_client(&c);
+    let root = c.join(journal::DEFAULT_DIR);
+    let before = snap(&c);
+    two_quick_changes(&c, &root);
+    newest_first_rollback_works(&c, &root);
+    assert_eq!(snap(&c), before);
+}
+
+#[test]
+fn journals_of_older_versions_made_in_one_second_are_ordered_by_their_checksums() {
+    let d = TempDir::new("oldIds");
+    let c = d.path().join("c");
+    make_client(&c);
+    let root = c.join(journal::DEFAULT_DIR);
+    let before = snap(&c);
+    two_quick_changes(&c, &root);
+    // rewrite the folders to the old naming `<stamp>-<slug>` with one shared stamp, so that the names sort against the order of the changes
+    for j in journal::list(&c, &root).unwrap().into_iter().map(|l| l.0) {
+        let slug = if j.label.starts_with("zzz") { "zzz-first" } else { "aaa-second" };
+        let new_id = format!("20261127T054155Z-{slug}");
+        let text = std::fs::read_to_string(j.dir.join("journal.txt")).unwrap().replace(&format!("id={}", j.id), &format!("id={new_id}"));
+        std::fs::write(j.dir.join("journal.txt"), text).unwrap();
+        std::fs::rename(&j.dir, root.join(&new_id)).unwrap();
+    }
+    newest_first_rollback_works(&c, &root);
+    assert_eq!(snap(&c), before);
+}
+
 #[test]
 fn rollback_is_blocked_after_compact_and_swap() {
     let d = TempDir::new("blocked2");
