@@ -773,7 +773,15 @@ fn try_take(backups: &Path) -> Result<Option<ChangeLock>> {
     }
 }
 
+/// Takes the lock or refuses with [`RUNNING_TEXT`]. A lock that is busy is tried again for a moment (about 0.3 s): [`running_in`] of another
+/// program takes the lock shared for an instant to look, which is not a change that is running, and must not refuse this one.
 fn take(backups: &Path) -> Result<ChangeLock> {
+    for _ in 0..30 {
+        if let Some(l) = try_take(backups)? {
+            return Ok(l);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     try_take(backups)?.ok_or_else(|| Error::Refused(RUNNING_TEXT.to_string()))
 }
 
@@ -943,26 +951,10 @@ fn clean_temps_of(target: &Path) {
 pub fn apply(layout: &LooseLayout, plan: LoosePlan, opts: &LooseOptions, check: FormatCheck<'_>, job: &Job) -> Result<LooseReport> {
     let backups = backups_of(layout)?;
     ensure_not_busy(layout, opts)?;
-    let fresh = !backups.exists();
     std::fs::create_dir_all(&backups).map_err(|e| Error::io(&backups, e))?;
-    let r = apply_in(layout, plan, opts, check, job, &backups);
-    if r.is_err() && fresh {
-        forget_fresh(&backups);
-    }
-    r
-}
-
-/// A backup folder this call made and nothing came of (the change was refused): its lock file and the folder go again, when nobody else
-/// is using it (the folder is only removed when empty, so a journal is never lost).
-fn forget_fresh(backups: &Path) {
-    if let Ok(Some(lock)) = try_take(backups) {
-        let only_the_lock = std::fs::read_dir(backups).is_ok_and(|rd| rd.flatten().all(|e| e.file_name() == LOCK_FILE));
-        if only_the_lock {
-            let _ = std::fs::remove_file(backups.join(LOCK_FILE));
-        }
-        drop(lock);
-    }
-    let _ = std::fs::remove_dir(backups);
+    // The lock file is never deleted, not even when the folder is new and the change fails: a program that opened it a moment before would
+    // hold a lock on a file nobody else can see, and a third one would make a new file and take its lock too (two changes at once).
+    apply_in(layout, plan, opts, check, job, &backups)
 }
 
 fn apply_in(layout: &LooseLayout, plan: LoosePlan, opts: &LooseOptions, check: FormatCheck<'_>, job: &Job, backups: &Path) -> Result<LooseReport> {

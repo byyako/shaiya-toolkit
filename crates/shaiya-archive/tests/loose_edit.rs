@@ -911,6 +911,45 @@ fn a_running_change_is_never_recovered_pruned_or_rolled_back_by_another() {
 }
 
 #[test]
+fn the_lock_file_survives_a_failed_first_change() {
+    let t = TempDir::new("l4-lockfile");
+    let l = world(&t);
+    let b = l.backups.clone().unwrap();
+    assert!(!b.exists());
+    // a first change into a new backup folder that is cancelled after it took the lock
+    let plan = le::plan(&l, change(vec![put("Item/c.txt", b"C")], &[]), &ok).unwrap();
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let e = le::apply(&l, plan, &opts(), &ok, &Job::new(&Silent, cancel)).unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{e:?}");
+    // the file stays: deleting it would let one program lock the old file and another a new one at the same time
+    assert!(b.join(le::LOCK_FILE).is_file(), "the lock file is still there");
+    assert!(!le::change_running(&l));
+    // and the folder works for the next change
+    apply_ok(&l, change(vec![put("Item/d.txt", b"D")], &[]));
+}
+
+#[test]
+fn a_look_at_the_lock_by_another_program_does_not_refuse_a_change() {
+    use std::time::Duration;
+    let t = TempDir::new("l4-probe");
+    let l = world(&t);
+    apply_ok(&l, change(vec![put("Item/b.txt", b"B")], &[]));
+    let b = l.backups.clone().unwrap();
+    // what `change_running` of another program does: the lock is held shared for a moment
+    let probe = std::fs::File::open(b.join(le::LOCK_FILE)).unwrap();
+    probe.lock_shared().unwrap();
+    let plan = le::plan(&l, change(vec![put("Item/c.txt", b"C")], &[]), &ok).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(probe);
+        });
+        le::apply(&l, plan, &opts(), &ok, &Job::silent()).expect("the change waited for the look to end");
+    });
+}
+
+#[test]
 fn a_marker_with_a_free_lock_is_an_interrupted_change() {
     // what a program that stopped leaves: the marker, and no lock held by anybody
     let t = TempDir::new("w17fix-free-lock");
