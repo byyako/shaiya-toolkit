@@ -523,7 +523,11 @@ fn a_change_made_between_plan_and_apply_is_detected() {
     let before = snap(t.path());
     let e = le::apply(&l, plan, &opts(), &ok, &Job::silent()).unwrap_err();
     assert!(e.to_string().contains("changed since the change was planned"), "{e}");
-    assert_eq!(snap(t.path()), before, "nothing was written, not even a journal");
+    // nothing was written, not even a journal; only the (empty) lock file of the new backup folder is left, by design (see L4)
+    let mut after = snap(t.path());
+    assert_eq!(after.remove("backups/loose.toolkit-lock"), Some(Some(Vec::new())));
+    after.remove("backups");
+    assert_eq!(after, before);
     // the same length and an older time: the stamp still differs
     let plan = le::plan(&l, change(vec![put("Item/b.txt", b"B3")], &["World/w.bin"]), &ok).unwrap();
     let f = std::fs::OpenOptions::new().write(true).open(l.data.join("World/w.bin")).unwrap();
