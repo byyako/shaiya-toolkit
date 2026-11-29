@@ -4,6 +4,23 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
+A fix release for 0.5.0. Everything here was validated offline (unit and integration tests); none of it was tried in the game, and the look of the Toolkit changes was not checked in a real window by the tests.
+
+- **Known problem, not fixed.** In one test client (US EP4.5 line, version 111), replacing `Sound/ch_potion01.wav` with `shaiya archive replace --in-place` made the game freeze on entering the world, even when the replacement was a byte-for-byte copy of the original file; replacing models, textures and animations the same way did not. The cause is not found: a static read of the client's loading code and the archive index showed nothing that depends on where the entry sits in `data.saf`. Test sound replacements on a copy until it is understood.
+
+### shaiya (CLI)
+
+- `shaiya patch rollback` without `--id`, and `shaiya patch history`, now find the newest change correctly when two changes were made in the same second; new journal folders carry a counter. Older journals still read.
+- A patch's signature is now checked against the same open file that is applied, so a patch file swapped after the check can no longer be applied unverified (`shaiya patch apply`, `shaiya loose apply`). The lock that stops other programs writing to the open file works on Windows only; on Linux and macOS it is advisory.
+- Loose-folder changes: the lock file in the backup folder is never deleted, and a brief look at the lock by another program no longer refuses a change.
+
+### Shaiya Toolkit
+
+- Turning or zooming the animation preview no longer takes the picture away: the old view keeps playing until the new one is ready, and the frame you are on is drawn first. Nothing re-renders while the drag is held; the picture changes after you let go.
+- One unreadable entry in the client list no longer empties it. The other clients are listed, and the broken one is shown with the reason and left as it is in `shared.json`.
+
 ## [0.5.0] - 2026-11-25
 
 Highlights. The entries below give the detail and the test behind each sentence. Everything here was validated offline on synthetic files and, where a line says so, on the US EP4.5 reference client (opt-in tests); nothing was tried in the game by the toolkit's tests, and none of it was tried on a real Shaiya-GX install.
