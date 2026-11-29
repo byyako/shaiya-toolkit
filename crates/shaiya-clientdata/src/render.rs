@@ -640,6 +640,38 @@ pub fn c3dc_picture_with(c: &C3dc, tex: Option<(&MipImage, AlphaMode)>, view: Vi
     })
 }
 
+/// Where a frame render reports what it has made while it runs, so a viewer can show the first pictures before the last is drawn.
+pub trait FrameSink {
+    /// Once, before any picture: the bone points of every frame (empty lists for a model without a skeleton).
+    fn bones(&mut self, _bones: &[Vec<[f32; 2]>]) {}
+    /// A finished picture: frame `index`, `width` x `height` pixels, RGBA.
+    fn frame(&mut self, _index: usize, _width: usize, _height: usize, _rgba: &[u8]) {}
+}
+
+/// A sink that ignores everything.
+pub struct NoSink;
+impl FrameSink for NoSink {}
+
+/// The order in which `count` frames are drawn when the viewer is at frame `start`: `start` first, then on in play order, wrapping.
+/// A `start` past the end is the last frame.
+pub fn frame_order(count: usize, start: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let start = start.min(count - 1);
+    (0..count).map(|k| (start + k) % count).collect()
+}
+
+/// The frame to show for `want` when only the frames flagged in `ready` are drawn so far: `want` itself, else the nearest drawn frame
+/// (the earlier one on a tie). `None` when none is drawn.
+pub fn nearest_ready(ready: &[bool], want: usize) -> Option<usize> {
+    if ready.is_empty() {
+        return None;
+    }
+    let want = want.min(ready.len() - 1);
+    (0..ready.len()).filter(|&i| ready[i]).min_by_key(|&i| (i.abs_diff(want), i > want))
+}
+
 /// The pre-rendered frames of an animation: one picture per `step` key units, the same view in every frame.
 #[derive(Clone, Debug)]
 pub struct AnimFrames {
@@ -675,6 +707,13 @@ pub fn anim_frames(ani: &Ani, meshes: &[&C3dcMesh], cancelled: &mut dyn FnMut() 
 /// alpha rule of each texture (`alpha[i]` for `textures[i]`; missing = cut-out). Frames use the nearest filter and share the textures; the
 /// number of frames is the same as without textures (at most [`MAX_ANIM_FRAMES`]).
 pub fn anim_frames_with(ani: &Ani, meshes: &[(&C3dcMesh, Option<usize>)], textures: &[MipImage], alpha: &[AlphaMode], view: View, cancelled: &mut dyn FnMut() -> bool) -> Option<AnimFrames> {
+    anim_frames_live(ani, meshes, textures, alpha, view, 0, &mut NoSink, cancelled)
+}
+
+/// [`anim_frames_with`] that reports to `sink` as it goes and draws the pictures starting at frame `start` (see [`frame_order`]): the bone
+/// points of every frame first, then each picture as it is done. The result is the same as without a sink.
+#[allow(clippy::too_many_arguments)]
+pub fn anim_frames_live(ani: &Ani, meshes: &[(&C3dcMesh, Option<usize>)], textures: &[MipImage], alpha: &[AlphaMode], view: View, start: usize, sink: &mut dyn FrameSink, cancelled: &mut dyn FnMut() -> bool) -> Option<AnimFrames> {
     let view = view.sanitized();
     let tex_of: Vec<Option<usize>> = meshes.iter().map(|m| m.1).collect();
     let meshes: Vec<&C3dcMesh> = meshes.iter().map(|m| m.0).collect();
@@ -722,10 +761,8 @@ pub fn anim_frames_with(ani: &Ani, meshes: &[(&C3dcMesh, Option<usize>)], textur
     }
     let fit = bounds.fit().unwrap_or(PreviewFit { mid: [0.0, 0.0], scale: 1.0, view });
 
-    // pass 2: the pictures and the bone points
-    let mut frames = Vec::new();
+    // pass 2: the bone points of every frame, then the pictures in play order from `start`
     let mut bones = Vec::with_capacity(count);
-    let (mut width, mut height) = ((PREVIEW_SIZE[0] * ANIM_PICTURE_SCALE) as usize, (PREVIEW_SIZE[1] * ANIM_PICTURE_SCALE) as usize);
     for i in 0..count {
         if cancelled() {
             return None;
@@ -744,11 +781,22 @@ pub fn anim_frames_with(ani: &Ani, meshes: &[(&C3dcMesh, Option<usize>)], textur
                 })
                 .collect(),
         );
-        if !faces.is_empty() {
+    }
+    sink.bones(&bones);
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let (mut width, mut height) = ((PREVIEW_SIZE[0] * ANIM_PICTURE_SCALE) as usize, (PREVIEW_SIZE[1] * ANIM_PICTURE_SCALE) as usize);
+    if !faces.is_empty() {
+        frames = vec![Vec::new(); count];
+        for i in frame_order(count, start) {
+            if cancelled() {
+                return None;
+            }
+            let world = pose(ani, &local, time(i));
             let (pos, _) = skin_all(&world);
             let pic = render_picture_with(&tris_of(&faces, meshes, &pos, &tex_of), textures, alpha, &edges_of(&edges, &pos), fit, ANIM_PICTURE_SCALE, Filter::Nearest);
             (width, height) = (pic.width, pic.height);
-            frames.push(pic.rgba);
+            sink.frame(i, width, height, &pic.rgba);
+            frames[i] = pic.rgba;
         }
     }
     Some(AnimFrames { step: step as f32, width, height, frames, bones, parents: ani.bones.iter().map(|b| b.parent).collect(), unposed_vertices, nonfinite_bones, triangles: faces.len() })
@@ -807,6 +855,12 @@ pub fn morph_frames(items: &[MorphItem], count: usize, pos: &mut dyn FnMut(usize
 /// [`morph_frames`] in `view`, with the alpha rule per item (`alpha[k]` for `items[k]`; missing = cut-out; a texture shared by items takes the
 /// rule of the first item that names it).
 pub fn morph_frames_with(items: &[MorphItem], alpha: &[AlphaMode], count: usize, view: View, pos: &mut dyn FnMut(usize, usize) -> Vec<V3>, tex: &mut dyn FnMut(&str) -> Option<Image>, cancelled: &mut dyn FnMut() -> bool) -> Option<MorphFrames> {
+    morph_frames_live(items, alpha, count, view, 0, &mut NoSink, pos, tex, cancelled)
+}
+
+/// [`morph_frames_with`] that reports to `sink` and draws the pictures starting at picture `start` (see [`frame_order`]).
+#[allow(clippy::too_many_arguments)]
+pub fn morph_frames_live(items: &[MorphItem], alpha: &[AlphaMode], count: usize, view: View, start: usize, sink: &mut dyn FrameSink, pos: &mut dyn FnMut(usize, usize) -> Vec<V3>, tex: &mut dyn FnMut(&str) -> Option<Image>, cancelled: &mut dyn FnMut() -> bool) -> Option<MorphFrames> {
     let view = view.sanitized();
     let step = count.div_ceil(MAX_ANIM_FRAMES).max(1);
     let shown = if count == 0 { 0 } else { (count - 1) / step + 1 };
@@ -864,24 +918,26 @@ pub fn morph_frames_with(items: &[MorphItem], alpha: &[AlphaMode], count: usize,
     }
     let fit = bounds.fit().unwrap_or(PreviewFit { mid: [0.0, 0.0], scale: 1.0, view });
 
-    let mut frames = Vec::new();
+    sink.bones(&vec![Vec::new(); shown]);
+    let mut frames: Vec<Vec<u8>> = Vec::new();
     let (mut width, mut height) = ((PREVIEW_SIZE[0] * ANIM_PICTURE_SCALE) as usize, (PREVIEW_SIZE[1] * ANIM_PICTURE_SCALE) as usize);
-    for i in 0..shown {
-        if cancelled() {
-            return None;
+    if !faces.is_empty() {
+        frames = vec![Vec::new(); shown];
+        for i in frame_order(shown, start) {
+            if cancelled() {
+                return None;
+            }
+            let p = positions(pos, i);
+            let tris: Vec<PreviewTri> = faces
+                .iter()
+                .map(|&(k, c)| PreviewTri { pos: c.map(|v| p[k].get(v).copied().unwrap_or([0.0; 3])), uv: c.map(|v| items[k].uv[v]), tex: item_tex[k] })
+                .collect();
+            let wire: Vec<[V3; 2]> = edges.iter().filter_map(|&(k, a, b)| Some([*p[k].get(a)?, *p[k].get(b)?])).collect();
+            let pic = render_picture_with(&tris, &textures, &tex_alpha, &wire, fit, ANIM_PICTURE_SCALE, Filter::Nearest);
+            (width, height) = (pic.width, pic.height);
+            sink.frame(i, width, height, &pic.rgba);
+            frames[i] = pic.rgba;
         }
-        if faces.is_empty() {
-            continue;
-        }
-        let p = positions(pos, i);
-        let tris: Vec<PreviewTri> = faces
-            .iter()
-            .map(|&(k, c)| PreviewTri { pos: c.map(|v| p[k].get(v).copied().unwrap_or([0.0; 3])), uv: c.map(|v| items[k].uv[v]), tex: item_tex[k] })
-            .collect();
-        let wire: Vec<[V3; 2]> = edges.iter().filter_map(|&(k, a, b)| Some([*p[k].get(a)?, *p[k].get(b)?])).collect();
-        let pic = render_picture_with(&tris, &textures, &tex_alpha, &wire, fit, ANIM_PICTURE_SCALE, Filter::Nearest);
-        (width, height) = (pic.width, pic.height);
-        frames.push(pic.rgba);
     }
     let anim = AnimFrames { step: step as f32, width, height, frames, bones: vec![Vec::new(); shown], parents: Vec::new(), unposed_vertices: 0, nonfinite_bones: 0, triangles: faces.len() };
     Some(MorphFrames { frames: anim, missing })
@@ -1105,8 +1161,77 @@ mod tests {
             asked > 61 + 5
         })
         .is_none());
-        assert_eq!(asked, 61 + 6, "stops in pass 2 after five frames");
+        assert_eq!(asked, 61 + 6, "stops in pass 2 after five frames of the bone points");
         assert!(anim_frames(&ani, &[&c.meshes[0]], &mut || false).is_some());
+    }
+
+    #[test]
+    fn frames_are_drawn_from_the_playhead_on_and_wrap() {
+        assert_eq!(frame_order(5, 0), [0, 1, 2, 3, 4]);
+        assert_eq!(frame_order(5, 3), [3, 4, 0, 1, 2]);
+        assert_eq!(frame_order(5, 9), [4, 0, 1, 2, 3], "a start past the end is the last frame");
+        assert!(frame_order(0, 3).is_empty());
+        assert_eq!(frame_order(1, 0), [0]);
+    }
+
+    #[test]
+    fn the_nearest_drawn_frame_stands_in_for_one_not_drawn_yet() {
+        assert_eq!(nearest_ready(&[false, false, false], 1), None);
+        assert_eq!(nearest_ready(&[], 0), None);
+        assert_eq!(nearest_ready(&[false, true, false, false, false], 4), Some(1));
+        assert_eq!(nearest_ready(&[true, false, false, false, true], 3), Some(4));
+        assert_eq!(nearest_ready(&[true, false, true], 1), Some(0), "the earlier one on a tie");
+        assert_eq!(nearest_ready(&[true, true, true], 2), Some(2), "the frame itself when it is drawn");
+        assert_eq!(nearest_ready(&[false, true], 7), Some(1), "a frame past the end is the last");
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        bones_at: Option<usize>,
+        order: Vec<usize>,
+        pictures: Vec<(usize, Vec<u8>)>,
+    }
+    impl FrameSink for Recorder {
+        fn bones(&mut self, bones: &[Vec<[f32; 2]>]) {
+            assert!(self.order.is_empty(), "the bone points come before the first picture");
+            self.bones_at = Some(bones.len());
+        }
+        fn frame(&mut self, index: usize, _w: usize, _h: usize, rgba: &[u8]) {
+            self.order.push(index);
+            self.pictures.push((index, rgba.to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_live_render_draws_the_playhead_first_and_gives_the_same_frames() {
+        let (ani, c) = arm();
+        let meshes = [(&c.meshes[0], None)];
+        let plain = anim_frames_with(&ani, &meshes, &[], &[], View::DEFAULT, &mut || false).unwrap();
+        let mut rec = Recorder::default();
+        let live = anim_frames_live(&ani, &meshes, &[], &[], View::DEFAULT, 40, &mut rec, &mut || false).unwrap();
+        assert_eq!(rec.bones_at, Some(61));
+        assert_eq!(rec.order, frame_order(61, 40));
+        assert_eq!(rec.order[0], 40);
+        assert_eq!(live.frames, plain.frames, "the order of drawing does not change a picture");
+        assert_eq!(live.bones, plain.bones);
+        for (i, px) in &rec.pictures {
+            assert_eq!(px, &live.frames[*i], "the sink got what the result holds");
+        }
+    }
+
+    #[test]
+    fn a_live_render_stopped_after_the_first_picture_has_reported_it() {
+        let (ani, c) = arm();
+        let meshes = [(&c.meshes[0], None)];
+        let mut rec = Recorder::default();
+        let mut asked = 0;
+        // 61 asks in pass 1, 61 for the bone points, then one per picture: say yes at the third picture
+        let r = anim_frames_live(&ani, &meshes, &[], &[], View::DEFAULT, 10, &mut rec, &mut || {
+            asked += 1;
+            asked > 61 + 61 + 2
+        });
+        assert!(r.is_none());
+        assert_eq!(rec.order, [10, 11], "the playhead frame came first, then the next");
     }
 
     #[test]
@@ -1553,7 +1678,7 @@ mod tests {
             asked > 61 + 5
         })
         .is_none());
-        assert_eq!(asked, 61 + 6, "stops in pass 2 after five frames");
+        assert_eq!(asked, 61 + 6, "stops in pass 2 after five frames of the bone points");
     }
 
     #[test]

@@ -162,7 +162,8 @@ pub fn m3do_preview(src: &dyn FileSource, data: &[u8], path: &str, textures: &Te
         format!("{}, the file's rate ({}) is not a positive number; played at {FALLBACK_RATE} frames per second", n(m.frames.len(), "frame", "frames"), m.frame_rate)
     };
     let items = [MorphItem { texture: picked.path.clone().unwrap_or_default(), faces: &m.faces, uv: m.vertices.iter().map(|x| x.uv).collect() }];
-    let made = render::morph_frames_with(&items, &[picked.alpha], m.frames.len(), look.view, &mut |_, f| m.frames[f].vertices.iter().map(|x| x.0).collect(), &mut |name| image_at(src, job, name), &mut || job.check().is_err()).ok_or_else(cancelled)?;
+    let mut feed = crate::anim_live::Feed(look.live.as_deref());
+    let made = render::morph_frames_live(&items, &[picked.alpha], m.frames.len(), look.view, look.start, &mut feed, &mut |_, f| m.frames[f].vertices.iter().map(|x| x.0).collect(), &mut |name| image_at(src, job, name), &mut || job.check().is_err()).ok_or_else(cancelled)?;
     job.check().map_err(|_| cancelled())?;
     let mut notes = picked.notes;
     if let Some(name) = made.missing.first() {
@@ -224,7 +225,8 @@ pub fn m3de_preview(src: &dyn FileSource, data: &[u8], path: &str, textures: &Te
         return Ok(PreviewData::Model { header, missing: Vec::new(), see_through: Vec::new(), invisible: Vec::new(), notes, texture: None, animations: Vec::new(), width, height, rgba });
     };
     let items = [MorphItem { texture: picked.path.clone().unwrap_or_default(), faces: &m.faces, uv: m.vertices.iter().map(|x| x.uv).collect() }];
-    let made = render::morph_frames_with(&items, &[picked.alpha], block.frames.len(), look.view, &mut |_, f| block.frames[f].vertices.iter().map(|x| x.delta).collect(), &mut |name| image_at(src, job, name), &mut || job.check().is_err()).ok_or_else(cancelled)?;
+    let mut feed = crate::anim_live::Feed(look.live.as_deref());
+    let made = render::morph_frames_live(&items, &[picked.alpha], block.frames.len(), look.view, look.start, &mut feed, &mut |_, f| block.frames[f].vertices.iter().map(|x| x.delta).collect(), &mut |name| image_at(src, job, name), &mut || job.check().is_err()).ok_or_else(cancelled)?;
     job.check().map_err(|_| cancelled())?;
     notes.extend(picked.notes);
     if let Some(name) = made.missing.first() {

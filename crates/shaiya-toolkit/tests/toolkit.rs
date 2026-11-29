@@ -3387,6 +3387,47 @@ fn zoom_renders_again_after_the_wheel_stops() {
 }
 
 #[test]
+fn turning_or_zooming_never_takes_the_picture_away() {
+    let mut w = ani_ready("051-noblank");
+    let before = first_frame(&w.h);
+    assert!(w.h.app.app.archive.has_texture());
+    // a turn and then a zoom before the first render is done: the preview data and the picture are there in every frame
+    w.h.app.app.archive.drag_view_for_tests(40.0, 10.0);
+    let mut zoomed = false;
+    let done = w.h.wait_until(WAIT, |h| {
+        assert!(matches!(h.app.app.archive.preview_data(), Some(shaiya_toolkit::preview::PreviewData::Anim { .. })), "the old frames stay until the new ones are in");
+        assert!(h.app.app.archive.has_texture(), "the picture stays up");
+        if !zoomed {
+            zoomed = true;
+            h.app.app.archive.wheel_view_for_tests(200.0);
+        }
+        h.app.app.archive.preview_ready() && h.app.tool_settings.preview_view[2] > 1.2 && matches!(h.app.app.archive.preview_data(), Some(shaiya_toolkit::preview::PreviewData::Anim { frames, .. }) if frames.frames[0] != before)
+    });
+    assert!(done, "the frames in the last view arrive");
+    w.h.frames(3);
+    let v = w.h.app.app.archive.preview.controls.ctl.view;
+    assert_eq!(w.h.app.app.archive.preview.controls.shown, v, "the picture on screen is in the view asked for");
+    assert!(w.h.app.app.archive.preview.controls.live.is_none(), "the live set is dropped when the job is done");
+}
+
+#[test]
+fn the_bones_and_pause_still_work_after_a_turn() {
+    let mut w = ani_ready("051-after-turn");
+    let before = first_frame(&w.h);
+    w.h.app.app.archive.drag_view_for_tests(-50.0, 0.0);
+    assert!(wait_new_frame(&mut w.h, &before));
+    w.h.frames(2);
+    assert!(w.h.app.app.archive.pause_anim_at(10.0));
+    w.h.frames(2);
+    assert!(w.h.app.app.archive.has_texture());
+    let out_dir = TempDir::new("051-after-turn-out");
+    let out = out_dir.path().join("turned.png");
+    with_cx(&mut w.h, |app, cx| app.archive.save_frame_to(&out, cx)).unwrap();
+    assert!(w.h.wait_until(WAIT, |h| !h.app.app.archive.is_saving_frame()));
+    assert!(out.is_file());
+}
+
+#[test]
 fn reset_view_returns_to_the_default() {
     let mut w = ani_ready("w7-reset");
     let start = first_frame(&w.h);
@@ -4548,4 +4589,45 @@ fn the_volume_setting_is_stored_and_sanitized() {
     assert_eq!(back.audio_volume, 0.25);
     assert_eq!(ToolkitSettings { audio_volume: 7.0, ..Default::default() }.sanitized().audio_volume, 0.8);
     assert_eq!(ToolkitSettings { audio_volume: f32::NAN, ..Default::default() }.sanitized().audio_volume, 0.8);
+}
+
+#[test]
+fn one_unreadable_client_entry_does_not_empty_the_list() {
+    let data = TempDir::new("l1-data");
+    let client = TempDir::new("l1-client");
+    synthetic(client.path());
+    let good = serde_json::json!({"name": "Good", "path": client.path().display().to_string()});
+    // a number where the path should be text, and a `kind` that is not text
+    let bad_path = serde_json::json!({"name": "Broken path", "path": 12});
+    let bad_kind = serde_json::json!({"name": "Broken kind", "path": "Z:/nowhere", "kind": 5, "future": [1, 2]});
+    let before = serde_json::json!({"theme": "light", "future_key": 7, "clients": [bad_path, good, bad_kind]});
+    std::fs::write(data.path().join("shared.json"), serde_json::to_string_pretty(&before).unwrap()).unwrap();
+    let h = Harness::<ToolkitApp>::new(shaiya_ui::ShellOptions { data_dir: Some(data.path().to_path_buf()), ..Default::default() });
+    let mut w = World { h, _data: data, client, data_path: PathBuf::new() };
+    w.data_path = w._data.path().to_path_buf();
+    w.h.frames(2);
+    let list = w.h.app.shell.shared().clients.clone();
+    let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Broken path", "Good", "Broken kind"], "the good entry is listed and the broken ones are marked, in file order");
+    assert!(list[1].damaged.is_none() && list[0].damaged.is_some() && list[2].damaged.is_some());
+    assert!(list[0].damaged.as_ref().unwrap().reason.contains("cannot be read"), "{:?}", list[0].damaged);
+    // the good entry opens; a broken one is refused with the reason and nothing opens
+    let dir = w.client_dir();
+    w.h.app.app.clients.open_manage(&w.h.app.shell);
+    w.h.frames(3);
+    let t = w.h.text();
+    assert!(t.contains("Broken path") && t.contains("Good") && t.contains("Broken kind"), "{t}");
+    assert!(t.contains("this entry cannot be read"), "the dialog says why: {t}");
+    // a change of the list keeps the raw entries as they were
+    with_cx(&mut w.h, |app, cx| app.add_client("Second", &dir, false, cx)).unwrap();
+    w.h.app.flush_settings(true);
+    let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(w.data_path.join("shared.json")).unwrap()).unwrap();
+    let arr = after["clients"].as_array().unwrap();
+    assert!(arr.contains(&before["clients"][0]) && arr.contains(&before["clients"][2]), "the raw entries are written back unchanged: {after}");
+    assert!(arr.iter().any(|c| c["name"] == "Second") && arr.iter().any(|c| c["name"] == "Good"), "{after}");
+    assert_eq!((after["theme"].as_str(), after["future_key"].as_i64()), (Some("light"), Some(7)), "other keys are kept");
+    // the focus reload shows them again
+    shaiya_toolkit::clients::reload(&mut w.h.app.shell);
+    let names: Vec<String> = w.h.app.shell.shared().clients.iter().map(|c| c.name.clone()).collect();
+    assert!(names.contains(&"Broken path".to_string()) && names.contains(&"Broken kind".to_string()) && names.contains(&"Second".to_string()), "{names:?}");
 }

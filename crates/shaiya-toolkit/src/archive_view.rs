@@ -612,7 +612,9 @@ pub struct PreviewState {
     /// Drag, wheel, reset and "Save frame as PNG...".
     pub controls: crate::preview_controls::PreviewControls,
     /// The one texture of the `.ANI` frame on screen, with the frame it shows.
-    anim_tex: Option<(usize, egui::TextureHandle)>,
+    anim_tex: Option<anim_view::AnimTex>,
+    /// The view the preview being made is drawn in (the picture on screen is in it once the job is done).
+    job_view: shaiya_clientdata::render::View,
 }
 
 /// The "Textures" check box of a model preview; true when it was changed (the preview is drawn again).
@@ -892,6 +894,7 @@ impl ArchiveView {
                 audio: crate::audio::Player::default(),
                 controls: Default::default(),
                 anim_tex: None,
+                job_view: shaiya_clientdata::render::View::DEFAULT,
             },
             textures: Vec::new(),
             pending: Vec::new(),
@@ -1235,6 +1238,9 @@ impl ArchiveView {
                 }
                 self.preview.texture_name = None;
                 self.preview.anim_tex = None;
+                // the picture on screen is now the one made in the view the job was given
+                self.preview.controls.shown = self.preview.job_view;
+                self.preview.controls.live = None;
                 if let PreviewData::Image { width, height, rgba, .. } | PreviewData::Map { width, height, rgba, .. } | PreviewData::Model { width, height, rgba, .. } = &d {
                     if !rgba.is_empty() {
                         let name = self.preview.row.and_then(|i| self.loaded.as_ref().map(|l| l.rows[i].path.clone())).unwrap_or_default();
@@ -1259,11 +1265,16 @@ impl ArchiveView {
                 self.preview.handle = None;
                 self.preview.error = Some(e.to_string());
                 self.preview.data = None;
+                self.preview.controls.live = None;
             }
-            Some(TaskOutcome::Cancelled) => self.preview.handle = None,
+            Some(TaskOutcome::Cancelled) => {
+                self.preview.handle = None;
+                self.preview.controls.live = None;
+            }
             Some(TaskOutcome::Panicked(m)) => {
                 self.preview.handle = None;
                 self.preview.error = Some(format!("internal error (a bug): {m}"));
+                self.preview.controls.live = None;
             }
         }
     }
@@ -1964,7 +1975,40 @@ impl ArchiveView {
         let textures = l.texture_index.clone();
         let r = &l.rows[row];
         let (path, all, mesh) = (r.path.clone(), self.preview.text_all, self.preview.anim_mesh.clone());
-        let look = crate::preview_tex::Look { textured: self.preview.textured, texture: self.preview.texture_pick, view: self.preview.controls.ctl.view };
+        let look = crate::preview_tex::Look { textured: self.preview.textured, texture: self.preview.texture_pick, view: self.preview.controls.ctl.view, live: None, start: 0 };
+        self.preview.job_view = look.view;
+        let h = cx.shell.tasks().spawn(TaskSpec { title: format!("Preview {}", r.name()), cancellable: true, exclusive: None }, move |job| preview::make_preview_look(&*a, &path, all, 0, &mesh, &cache, &textures, &look, job));
+        self.preview.handle = Some(h);
+    }
+
+    /// Makes the open preview again in the view the person turned or zoomed to. Nothing on screen is taken away: the picture of the old
+    /// view stays up (scaled for a zoom) while the worker draws the new pictures, the frame the player is on first (see `anim_live`), and
+    /// the finished set replaces the old one when the job is done. A render still running for an earlier view is cancelled.
+    fn restart_in_view(&mut self, row: usize, cx: &mut ToolkitCx<'_>) {
+        if self.preview.data.is_none() || self.loaded.is_none() {
+            self.start_preview(row, cx);
+            return;
+        }
+        let Some(l) = &self.loaded else { return };
+        let Some(a) = l.source() else { return };
+        if let Some(h) = &self.preview.handle {
+            h.cancel();
+        }
+        self.preview.handle = None;
+        self.preview.fit = cx.settings.preview_fit;
+        self.preview.alpha = cx.settings.preview_alpha;
+        let cache = l.mesh_cache.clone();
+        let textures = l.texture_index.clone();
+        let r = &l.rows[row];
+        let (path, all, mesh) = (r.path.clone(), self.preview.text_all, self.preview.anim_mesh.clone());
+        let view = self.preview.controls.ctl.view;
+        let (live, start) = match &self.preview.data {
+            Some(PreviewData::Anim { frames, .. }) => (Some(crate::anim_live::LiveFrames::new(view)), self.preview.player.frame_index(frames.step, frames.bones.len())),
+            _ => (None, 0),
+        };
+        self.preview.controls.live = live.clone();
+        self.preview.job_view = view;
+        let look = crate::preview_tex::Look { textured: self.preview.textured, texture: self.preview.texture_pick, view, live, start };
         let h = cx.shell.tasks().spawn(TaskSpec { title: format!("Preview {}", r.name()), cancellable: true, exclusive: None }, move |job| preview::make_preview_look(&*a, &path, all, 0, &mesh, &cache, &textures, &look, job));
         self.preview.handle = Some(h);
     }
@@ -2056,6 +2100,10 @@ impl ArchiveView {
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
         match self.preview.data.as_ref()? {
             PreviewData::Anim { frames, .. } => {
+                // a picture of a render in a new view that is on screen is the one to save
+                if let Some(shot) = self.preview.anim_tex.as_ref().and_then(|t| t.live.as_ref()) {
+                    return Some((format!("{stem}-{}.png", self.preview.player.t.floor() as i64), shot.width as u32, shot.height as u32, shot.rgba.clone()));
+                }
                 let idx = self.preview.player.frame_index(frames.step, frames.frames.len());
                 let rgba = frames.frames.get(idx).filter(|f| !f.is_empty())?;
                 Some((format!("{stem}-{}.png", self.preview.player.t.floor() as i64), frames.width as u32, frames.height as u32, rgba.clone()))
@@ -3875,9 +3923,14 @@ impl ArchiveView {
                     }
                 }
                 Act::Open(what) => {
-                    if what == "reload-preview" || what == "anim-mesh" || what == "texture-choice" || what == "view-change" {
+                    if what == "reload-preview" || what == "anim-mesh" || what == "texture-choice" {
                         if let Some(r) = self.preview.row {
                             self.start_preview(r, cx);
+                        }
+                    }
+                    if what == "view-change" {
+                        if let Some(r) = self.preview.row {
+                            self.restart_in_view(r, cx);
                         }
                     }
                     if what == "save-frame" {

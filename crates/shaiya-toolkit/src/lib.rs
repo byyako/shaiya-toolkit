@@ -4,6 +4,7 @@
 
 pub mod anim_compare;
 pub mod anim_edit;
+pub mod anim_live;
 pub mod anim_view;
 pub mod apply_tab;
 pub mod audio;

@@ -20,11 +20,15 @@ pub struct Look {
     pub textured: bool,
     pub texture: usize,
     pub view: shaiya_clientdata::render::View,
+    /// Where an animation preview reports its pictures as they are drawn (set when it is made again after a turn or a zoom).
+    pub live: Option<std::sync::Arc<crate::anim_live::LiveFrames>>,
+    /// The frame the player is on: an animation preview draws it first.
+    pub start: usize,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { textured: true, texture: 0, view: shaiya_clientdata::render::View::DEFAULT }
+        Look { textured: true, texture: 0, view: shaiya_clientdata::render::View::DEFAULT, live: None, start: 0 }
     }
 }
 
